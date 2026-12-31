@@ -580,13 +580,14 @@ describe("interleaved operations", () => {
         const ul_ret : number = await tfs.unlink("/unlinkme");
         expect(ul_ret).toBe(0);
 
-        // Check inode was deleted, fd is stale, read returns -1.
+        // POSIX semantics: an open fd survives unlink and can still read the data.
 
         const buf : Uint8Array = new Uint8Array(3);
         await tfs.lseek(fd, 0, O.SET);
 
         const nr : number = await tfs.read(fd, buf, 3);
-        expect(nr).toBe(-1);
+        expect(nr).toBe(3);
+        expect(Array.from(buf)).toEqual([1, 2, 3]);
 
         // Check close still succeeds.
 
@@ -916,11 +917,15 @@ describe("rename", () => {
         expect(ret).toBe(-1);
     });
 
-    test("should fail on directory source", async () => {
+    test("should rename a directory", async () => {
         await tfs.mkdir("/dirsrc");
 
         const ret : number = await tfs.rename("/dirsrc", "/dirdst");
-        expect(ret).toBe(-1);
+        expect(ret).toBe(0);
+
+        const sb : StatBuf = { size: 0, mode: 0, nlink: 0 };
+        expect(await tfs.stat("/dirsrc", sb)).toBe(-1);
+        expect(await tfs.stat("/dirdst", sb)).toBe(0);
     });
 
     test("should fail when target parent does not exist", async () => {
@@ -1283,7 +1288,7 @@ describe("export / import", () => {
     });
 
     test("should reject entry count exceeding inode count", () => {
-        const buf = new Uint8Array(38); // 20 header + 18 inode
+        const buf = new Uint8Array(74); // 20 header + 54 v2 inode
         const view = new DataView(buf.buffer);
 
         buf.set(TinyFS.MAGIC);
@@ -1296,7 +1301,7 @@ describe("export / import", () => {
         view.setInt32(24, O.TYPE_DIR, true); // mode
         view.setUint32(28, 1, true);         // nlink
         view.setUint32(32, 0, true);         // size
-        view.setUint16(36, 2, true);         // ecount=2, but inode_count=1
+        view.setUint16(72, 2, true);         // ecount=2, but inode_count=1
 
         expect(TinyFS.import("test_ecount_bad", buf.buffer)).rejects.toThrow("Malformed TinyFS blob: entry count exceeds inode count");
     });

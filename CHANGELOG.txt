@@ -1,3 +1,13 @@
+v2.0.0 12/31/2026
+
+o Version 2 core format: atime/mtime/ctime, uid/gid, symlinks, chmod/utimes.
+o POSIX open-file semantics: open descriptors survive rename and unlink.
+o Directory rename support and strict version/timestamp updates.
+o Change events via tfs.onChange().
+o Added @bielok/tinyfs/unkernel: unkernel Fs adapter for 9p mounts.
+o Added @bielok/tinyfs/sync and @bielok/tinyfs/fsa: three-way two-way sync
+  against local directories via the File System Access API.
+
 v1.1.0 9/6/2026
 
 o Added support for filesystem serialization, import and export.

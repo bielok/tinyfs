@@ -111,7 +111,7 @@ describe("browser", () => {
         "readdir empty directory returns empty array",
         "readdir nonexistent path returns -1",
         "rename overwrite existing target",
-        "rename directory source returns -1",
+        "rename directory source succeeds",
         "rename target parent missing returns -1",
         "export and import roundtrip",
     ])

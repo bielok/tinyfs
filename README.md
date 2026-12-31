@@ -378,6 +378,51 @@ const blob = await tfs.export();
 const restored = await TinyFS.import("my-db", blob);
 ```
 
+## Adapters & two-way sync
+
+v2 adds timestamps, uid/gid, symlinks, chmod/utimes, POSIX open-file
+survival across unlink/rename, and change events to the core.
+
+### unkernel
+
+Mount a TinyFS project directly into an unkernel guest over 9p:
+
+```ts
+import { TinyFS } from "@bielok/tinyfs";
+import { createUnkernelFs } from "@bielok/tinyfs/unkernel";
+
+const tfs = await TinyFS.create("project-demo");
+const vm  = await createKernel({ /* ... */ });
+
+await vm.mount("/work", createUnkernelFs(tfs));
+```
+
+### Two-way sync (Chrome File System Access)
+
+```ts
+import { createSyncEngine, createTinyFSReplica, IndexedDBStateStore } from "@bielok/tinyfs/sync";
+import { createFSAReplica, loadDirectoryHandle, saveDirectoryHandle } from "@bielok/tinyfs/fsa";
+
+const handle = await window.showDirectoryPicker({ mode: "readwrite" });
+await saveDirectoryHandle("project-demo", handle);
+
+const sync = createSyncEngine({
+    local:  createTinyFSReplica(tfs),
+    remote: createFSAReplica(handle),
+    state:  new IndexedDBStateStore("tinyfs-sync:project-demo"),
+    exclude: [".git"],
+});
+
+await sync.sync();
+const stop = sync.startAuto({ pollMs: 5000 });
+```
+
+Sync is a local three-way merge: the last agreed manifest is persisted in
+IndexedDB, pushes/pulls are incremental (hash-cached), deletes propagate only
+with base evidence, and concurrent divergent edits keep both versions with a
+deterministic `.sync-conflict-<hash>` copy. `.git` is excluded by default and
+symlinks are not synced to FSA (which cannot represent them).
+
 ## Building & Running tests
 
 ```bash

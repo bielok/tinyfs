@@ -732,8 +732,11 @@ test("open unlink close close succeeds after unlink", async function () {
     let buf = new Uint8Array(3);
 
     let nr = await tfs.read(fd, buf, 3);
-    if (nr !== -1)
-        return "read should return -1 got " + nr;
+    if (nr !== 3)
+        return "read should return 3 got " + nr;
+
+    if (buf[0] !== 1 || buf[1] !== 2 || buf[2] !== 3)
+        return "open fd lost its data after unlink";
 
     let c_ret = tfs.close(fd);
     if (c_ret !== 0)
@@ -1045,10 +1048,17 @@ test("rename overwrite existing target", async function () {
     return null;
 });
 
-test("rename directory source returns -1", async function () {
+test("rename directory source succeeds", async function () {
     await tfs.mkdir("/dirsrc");
     let ret = await tfs.rename("/dirsrc", "/dirdst");
-    return ok(ret, -1);
+    if (ret !== 0)
+        return ok(ret, 0);
+
+    let sb = { size: 0, mode: 0, nlink: 0 };
+    if (await tfs.stat("/dirdst", sb) !== 0)
+        return "renamed directory missing";
+
+    return null;
 });
 
 test("rename target parent missing returns -1", async function () {

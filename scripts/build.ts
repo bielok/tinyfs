@@ -19,6 +19,14 @@ const VARIANTS : Variant[] = [
     { format: "esm",  minify: false, isUMD: true,  outfile: "dist/tinyfs.umd.js",      entrypoint: "src/tinyfs.ts",     globalName: "tinyfs" },
     { format: "esm",  minify: true,  isUMD: true,  outfile: "dist/tinyfs.umd.min.js",  entrypoint: "src/tinyfs.ts",     globalName: "tinyfs" },
 
+    // Subpath adapters / sync engine.
+    { format: "esm", minify: false, isUMD: false, outfile: "dist/unkernel.esm.js", entrypoint: "src/unkernel.ts", globalName: "unkernel" },
+    { format: "cjs", minify: false, isUMD: false, outfile: "dist/unkernel.cjs",    entrypoint: "src/unkernel.ts", globalName: "unkernel" },
+    { format: "esm", minify: false, isUMD: false, outfile: "dist/sync.esm.js",     entrypoint: "src/sync.ts",     globalName: "sync" },
+    { format: "cjs", minify: false, isUMD: false, outfile: "dist/sync.cjs",        entrypoint: "src/sync.ts",     globalName: "sync" },
+    { format: "esm", minify: false, isUMD: false, outfile: "dist/fsa.esm.js",      entrypoint: "src/fsa.ts",      globalName: "fsa" },
+    { format: "cjs", minify: false, isUMD: false, outfile: "dist/fsa.cjs",         entrypoint: "src/fsa.ts",      globalName: "fsa" },
+
     // bench bundle: pure-TS shared benchmark logic, reused by both the
     // headless runner (scripts/bench.ts) and the in-browser page (bench.html).
     { format: "esm",  minify: false, isUMD: true,  outfile: "dist/bench.umd.js",     entrypoint: "bench/bench.ts", globalName: "bench"  },
@@ -120,7 +128,7 @@ async function buildVariant (
 async function buildTypes () : Promise<void>
 {
     const proc = Bun.spawnSync([
-        "bunx", "tsc", "src/tinyfs.ts",
+        "bunx", "tsc", "src/tinyfs.ts", "src/unkernel.ts", "src/sync.ts", "src/fsa.ts",
         "--declaration", "--emitDeclarationOnly",
         "--outDir", "dist",
         "--skipLibCheck",

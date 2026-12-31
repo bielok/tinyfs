@@ -1,6 +1,6 @@
 {
   "name": "@bielok/tinyfs",
-  "version": "1.1.0",
+  "version": "2.0.0",
   "description": "An in-browser filesystem built on IndexedDB.",
   "license": "Public Domain",
   "repository": {
@@ -28,6 +28,21 @@
       "types": "./dist/tinyfs.d.ts",
       "import": "./dist/tinyfs.esm.js",
       "require": "./dist/tinyfs.cjs"
+    },
+    "./unkernel": {
+      "types": "./dist/unkernel.d.ts",
+      "import": "./dist/unkernel.esm.js",
+      "require": "./dist/unkernel.cjs"
+    },
+    "./sync": {
+      "types": "./dist/sync.d.ts",
+      "import": "./dist/sync.esm.js",
+      "require": "./dist/sync.cjs"
+    },
+    "./fsa": {
+      "types": "./dist/fsa.d.ts",
+      "import": "./dist/fsa.esm.js",
+      "require": "./dist/fsa.cjs"
     }
   },
   "sideEffects": false,
