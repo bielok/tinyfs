@@ -16,6 +16,7 @@ import type {
     SyncEntryType,
     HashCache,
     ReplicaConstraints,
+    TrashEntry,
 } from "./sync.ts";
 
 const INTERNAL_ROOT  = ".tinyfs-sync";
@@ -133,6 +134,12 @@ export interface FSAReplicaOptions
     normalizeUnicode? : boolean;
     /** Defaults to true on Windows, false elsewhere. */
     windowsNames?     : boolean;
+    /**
+     * Skip re-hashing unchanged files by trusting size+lastModified. Off by
+     * default: an external edit can preserve both, and hashing is the only
+     * reliable change detector FSA offers.
+     */
+    trustFileMetadata? : boolean;
 }
 
 function detectWindows () : boolean
@@ -158,6 +165,7 @@ export function createFSAReplica (
 ) : SyncReplica
 {
     const id = opts?.id ?? "fsa";
+    const trustFileMetadata = opts?.trustFileMetadata ?? false;
     let tokenCounter = 0;
 
     const constraints : ReplicaConstraints = {
@@ -367,7 +375,8 @@ export function createFSAReplica (
                     };
 
                     const cached = cache.get(childRel);
-                    const cacheSafe = cached !== undefined &&
+                    const cacheSafe = trustFileMetadata &&
+                        cached !== undefined &&
                         cached.size === size &&
                         cached.mtimeMs === mtimeMs &&
                         (Date.now() - mtimeMs) > RACY_WINDOW_MS;
@@ -615,6 +624,83 @@ export function createFSAReplica (
             {
                 try { await replica.discardStage(token); } catch { /* best effort */ }
                 throw err;
+            }
+        },
+
+        async listTrash () : Promise<TrashEntry[]>
+        {
+            if (!await validateInternalRootIfPresent())
+                return [];
+
+            let trashDir : FileSystemDirectoryHandle;
+
+            try
+            {
+                trashDir = await resolveDir(root, INTERNAL_TRASH, false);
+            }
+            catch (err)
+            {
+                if (isNotFound(err))
+                    return [];
+                throw err;
+            }
+
+            const out : TrashEntry[] = [];
+
+            const walk = async (dir : FileSystemDirectoryHandle, hash : string, rel : string) : Promise<void> =>
+            {
+                for await (const [name, handle] of (dir as any).entries() as AsyncIterable<[string, FileSystemHandle]>)
+                {
+                    if (handle.kind === "directory")
+                    {
+                        const nextHash = hash === "" ? name : hash;
+                        const nextRel  = hash === "" ? "" : joinPath(rel, name);
+                        await walk(handle as FileSystemDirectoryHandle, nextHash, nextRel);
+                        continue;
+                    }
+
+                    if (hash === "")
+                        continue;
+
+                    const childRel = joinPath(rel, name);
+                    const fileHandle = handle as FileSystemFileHandle;
+                    const { entry } = await hashFileStable(fileHandle, childRel);
+                    out.push({ hash, path: childRel, entry });
+                }
+            };
+
+            await walk(trashDir, "", "");
+            return out;
+        },
+
+        async removeTrash (hash : string, path : string) : Promise<void>
+        {
+            if (!await validateInternalRootIfPresent())
+                return;
+
+            const full = joinPath(joinPath(INTERNAL_TRASH, hash), path);
+
+            try { await removeFileAt(root, full); }
+            catch (err) { if (!isNotFound(err)) throw err; }
+
+            let relDir = parentOf(full);
+
+            while (relDir !== INTERNAL_TRASH && relDir.startsWith(INTERNAL_TRASH + "/"))
+            {
+                const parent = await resolveParent(root, relDir, false);
+                const name = baseName(relDir);
+
+                try
+                {
+                    await parent.removeEntry(name, { recursive: false });
+                }
+                catch (err)
+                {
+                    if (!isNotFound(err))
+                        break;
+                }
+
+                relDir = parentOf(relDir);
             }
         },
 

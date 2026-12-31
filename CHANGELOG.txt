@@ -9,7 +9,9 @@ o Added @bielok/tinyfs/sync and @bielok/tinyfs/fsa: three-way two-way sync
   against local directories via the File System Access API, with streaming
   two-phase staging, conditional atomic commits, hash verification, trash
   backups, consistent scans, collision refusal, exclusive sync locking, and
-  marker-guarded internal storage.
+  marker-guarded internal storage. Concurrent-change retries discard hash
+  caches, FSA hashes content by default, and trash supports listing,
+  restoring, and retention pruning.
 
 v1.1.0 9/6/2026
 

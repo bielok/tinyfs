@@ -89,6 +89,10 @@ export interface SyncReplica
     discardStage(token : string): Promise<void>;
     /** Backup the current file at `path` into `.tinyfs-sync/trash/<hash>/<path>`. */
     preserve(path : string, entry : SyncEntry): Promise<void>;
+    /** Enumerate recoverable files under `.tinyfs-sync/trash/`. */
+    listTrash(): Promise<TrashEntry[]>;
+    /** Remove one trash file and prune now-empty directories. */
+    removeTrash(hash : string, path : string): Promise<void>;
     /** Remove leftover staging data (called under the sync lock). */
     cleanup?(): Promise<void>;
 
@@ -98,6 +102,21 @@ export interface SyncReplica
     setMode?(path : string, mode : number): Promise<void>;
     setTimes?(path : string, mtimeMs : number): Promise<void>;
     onDidChange?(listener : () => void): (() => void) | null;
+}
+
+export interface TrashEntry
+{
+    hash    : string;
+    path    : string;
+    entry   : SyncEntry;
+}
+
+export interface TrashRetention
+{
+    /** Remove entries older than this many milliseconds. */
+    maxAgeMs? : number;
+    /** Keep at most the newest N entries. */
+    keep?     : number;
 }
 
 export interface SyncState
@@ -125,6 +144,8 @@ export interface SyncOptions
     lockName?        : string;
     /** Called when an automatic sync cycle fails. */
     onError?         : (err : unknown) => void;
+    /** Optional trash pruning applied after a successful cycle. */
+    trashRetention?  : TrashRetention;
 }
 
 export interface SyncReport
@@ -306,6 +327,119 @@ function depthOf (path : string) : number
 function isInternalPath (path : string) : boolean
 {
     return path.split("/")[0] === INTERNAL_ROOT;
+}
+
+function validateRelativePath (path : string) : void
+{
+    if (path === "" || path.startsWith("/") || path.endsWith("/") || path.includes("//") || path.includes("\0"))
+        throw new SyncSafetyError(`invalid relative path ${JSON.stringify(path)}`);
+
+    for (const part of path.split("/"))
+        if (part === "" || part === "." || part === "..")
+            throw new SyncSafetyError(`invalid relative path ${JSON.stringify(path)}`);
+
+    if (isInternalPath(path))
+        throw new SyncSafetyError(`refusing to restore into internal path ${JSON.stringify(path)}`);
+}
+
+export function trashPathFor (hash : string, path : string) : string
+{
+    return joinPath(joinPath(INTERNAL_TRASH, hash), path);
+}
+
+/**
+ * Restore one trashed file back to its original path (or another path).
+ * Existing destination content is preserved to trash first, and the restored
+ * bytes are hash-verified before the commit.
+ */
+export async function restoreFromTrash (
+    replica   : SyncReplica,
+    item      : TrashEntry,
+    destPath? : string
+): Promise<void>
+{
+    const target = (destPath ?? item.path).replace(/^\/+/, "");
+
+    validateRelativePath(target);
+    validateRelativePath(item.path);
+
+    const srcPath = trashPathFor(item.hash, item.path);
+    const srcEntry = await replica.inspect(srcPath);
+
+    if (srcEntry === null)
+        throw new Error(`trash entry missing: ${item.hash}/${item.path}`);
+
+    if (srcEntry.type !== "file")
+        throw new SyncSafetyError(`trash entry is not a file: ${item.hash}/${item.path}`);
+
+    if (srcEntry.hash !== item.hash)
+        throw new SyncVerificationError(`trash entry hash mismatch: ${item.path}`);
+
+    const existing = await replica.inspect(target);
+
+    if (existing !== null)
+    {
+        if (existing.type === "dir")
+            throw new SyncSafetyError(`cannot restore file over directory: ${target}`);
+
+        await replica.preserve(target, existing);
+    }
+
+    const token = await replica.stageChunks(target, replica.readChunks(srcPath), item.hash);
+
+    try
+    {
+        await replica.commitStage(token, target, item.entry.mode, existing);
+    }
+    catch (err)
+    {
+        try { await replica.discardStage(token); } catch { /* best effort */ }
+        throw err;
+    }
+
+    const check = await replica.inspect(target);
+
+    if (check === null || check.hash !== item.hash)
+        throw new SyncVerificationError(`restored file failed verification: ${target}`);
+}
+
+/**
+ * Prune trash by age and/or keep the newest N entries. Returns removed count.
+ */
+export async function pruneTrash (
+    replica   : SyncReplica,
+    retention : TrashRetention
+): Promise<number>
+{
+    const items = await replica.listTrash();
+
+    if (items.length === 0)
+        return 0;
+
+    const sorted = items.slice().sort((a, b) => b.entry.mtimeMs - a.entry.mtimeMs);
+    const remove = new Map<string, TrashEntry>();
+    const now = Date.now();
+
+    if (retention.maxAgeMs !== undefined)
+    {
+        for (const item of sorted)
+            if (now - item.entry.mtimeMs > retention.maxAgeMs)
+                remove.set(`${item.hash}\0${item.path}`, item);
+    }
+
+    if (retention.keep !== undefined)
+    {
+        for (let i = Math.max(0, retention.keep); i < sorted.length; i++)
+        {
+            const item = sorted[i]!;
+            remove.set(`${item.hash}\0${item.path}`, item);
+        }
+    }
+
+    for (const item of remove.values())
+        await replica.removeTrash(item.hash, item.path);
+
+    return remove.size;
 }
 
 function entryEqual (a : SyncEntry | undefined, b : SyncEntry | undefined) : boolean
@@ -772,15 +906,17 @@ export function createSyncEngine (opts : SyncOptions) : SyncEngine
             );
     };
 
-    const doSync = async () : Promise<SyncReport> =>
+    const doSync = async (refreshCaches = false) : Promise<SyncReport> =>
     {
         await opts.local.cleanup?.();
         await opts.remote.cleanup?.();
 
         const prev = await stateStore.load();
         const base = stateToManifest(prev?.base ?? {});
-        const localCache  = recordToCache(prev?.caches?.[opts.local.id]);
-        const remoteCache = recordToCache(prev?.caches?.[opts.remote.id]);
+        // A retry after a concurrent-change failure forces full re-hashing so
+        // a stale metadata cache can never wedge sync in a retry loop.
+        const localCache  = refreshCaches ? new Map() : recordToCache(prev?.caches?.[opts.local.id]);
+        const remoteCache = refreshCaches ? new Map() : recordToCache(prev?.caches?.[opts.remote.id]);
 
         const local  = await opts.local.scan(localCache, isExcluded);
         const remote = await opts.remote.scan(remoteCache, isExcluded);
@@ -1016,6 +1152,15 @@ export function createSyncEngine (opts : SyncOptions) : SyncEngine
 
             await stateStore.save(finalState);
 
+            if (opts.trashRetention !== undefined)
+            {
+                for (const replica of [opts.local, opts.remote])
+                {
+                    try { await pruneTrash(replica, opts.trashRetention); }
+                    catch (err) { opts.onError?.(err); }
+                }
+            }
+
             return {
                 localWrites:   sides[0]!.writes,
                 remoteWrites:  sides[1]!.writes,
@@ -1043,7 +1188,29 @@ export function createSyncEngine (opts : SyncOptions) : SyncEngine
 
     const sync = () : Promise<SyncReport> =>
     {
-        const run = chain.then(() => withExclusiveLock(lockName, doSync));
+        const run = chain.then(() => withExclusiveLock(lockName, async () => {
+            let lastError : unknown;
+
+            for (let attempt = 0; attempt < 3; attempt++)
+            {
+                try
+                {
+                    return await doSync(attempt > 0);
+                }
+                catch (err)
+                {
+                    lastError = err;
+
+                    if (err instanceof SyncConcurrentError && attempt < 2)
+                        continue;
+
+                    throw err;
+                }
+            }
+
+            throw lastError;
+        }));
+
         chain = run.then(() => undefined, () => undefined);
         return run;
     };
@@ -1688,6 +1855,82 @@ export function createTinyFSReplica (tfs : TinyFS, root = "/", id = "tinyfs") : 
             {
                 try { await replica.discardStage(token); } catch { /* best effort */ }
                 throw err;
+            }
+        },
+
+        async listTrash () : Promise<TrashEntry[]>
+        {
+            if (!await validateInternalRootIfPresent())
+                return [];
+
+            if (await statRaw(INTERNAL_TRASH) === null)
+                return [];
+
+            const out : TrashEntry[] = [];
+
+            const walk = async (dirRel : string, hash : string, rel : string) : Promise<void> =>
+            {
+                const entries = await tfs.readdir(abs(dirRel));
+
+                if (!Array.isArray(entries))
+                    return;
+
+                for (const ent of entries as DirEnt[])
+                {
+                    const childRel = joinPath(dirRel, ent.name);
+                    const sb = await statRaw(childRel);
+
+                    if (sb === null)
+                        continue;
+
+                    if ((sb.mode & O.TYPE_MASK) === O.TYPE_DIR)
+                    {
+                        if (hash === "")
+                            await walk(childRel, ent.name, "");
+                        else
+                            await walk(childRel, hash, joinPath(rel, ent.name));
+
+                        continue;
+                    }
+
+                    if (hash === "")
+                        continue;
+
+                    const path = joinPath(rel, ent.name);
+                    const { hash: fileHash, sb: after } = await hashPathStable(childRel);
+                    out.push({
+                        hash,
+                        path,
+                        entry: { ...toEntry(after), hash: fileHash },
+                    });
+                }
+            };
+
+            await walk(INTERNAL_TRASH, "", "");
+            return out;
+        },
+
+        async removeTrash (hash : string, path : string) : Promise<void>
+        {
+            if (!await validateInternalRootIfPresent())
+                return;
+
+            const full = joinPath(joinPath(INTERNAL_TRASH, hash), path);
+
+            if (await statRaw(full) !== null)
+                await tfs.unlink(abs(full));
+
+            let relDir = parentOf(full);
+
+            while (relDir !== INTERNAL_TRASH && relDir.startsWith(INTERNAL_TRASH + "/"))
+            {
+                if (await statRaw(relDir) === null)
+                    break;
+
+                if (await tfs.rmdir(abs(relDir)) !== 0)
+                    break;
+
+                relDir = parentOf(relDir);
             }
         },
 

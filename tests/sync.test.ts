@@ -9,6 +9,8 @@ import {
     sha256Hex,
     SyncConcurrentError,
     SyncSafetyError,
+    restoreFromTrash,
+    pruneTrash,
 } from "../src/sync.ts";
 import type { Manifest, SyncEntry, SyncReplica, SyncState, HashCache } from "../src/sync.ts";
 
@@ -265,11 +267,15 @@ describe("two-way sync", () => {
         };
 
         const engine = createSyncEngine({ local, remote: racing, state: store });
-        await expect(engine.sync()).rejects.toBeInstanceOf(SyncConcurrentError);
+        const rep = await engine.sync();
+        expect(rep.conflicts.length).toBe(1);
+        const copy = rep.conflicts[0]!.copy;
 
-        // Neither edit was destroyed.
+        // The retry re-scanned, saw both edits and preserved both as a conflict.
         expect(new TextDecoder().decode((await a.readFile("/f.txt"))!)).toBe("agent-edit");
-        expect(new TextDecoder().decode((await b.readFile("/f.txt"))!)).toBe("user-edit");
+        expect(new TextDecoder().decode((await b.readFile("/f.txt"))!)).toBe("agent-edit");
+        expect(new TextDecoder().decode((await a.readFile("/" + copy))!)).toBe("user-edit");
+        expect(new TextDecoder().decode((await b.readFile("/" + copy))!)).toBe("user-edit");
     });
 
     test("refuses case/normalization collisions on case-insensitive replicas", async () => {
@@ -292,11 +298,12 @@ describe("two-way sync", () => {
         expect(root.children.has("foo")).toBe(false);
     });
 
-    test("FSA same-size edits within timestamp resolution are still detected", async () => {
+    test("FSA preserved-mtime same-size edits are still detected", async () => {
         const { createFSAReplica } = await import("../src/fsa.ts");
         const tfs = await TinyFS.create("fsa-racy-" + Date.now());
         const root = memDir() as Extract<MemNode, { kind: "dir" }>;
-        const node = { kind: "file" as const, data: new TextEncoder().encode("aaaa"), lastModified: Date.now() };
+        const oldMtime = Date.now() - 60_000;
+        const node = { kind: "file" as const, data: new TextEncoder().encode("aaaa"), lastModified: oldMtime };
         root.children.set("f.txt", node);
 
         const fsa = createFSAReplica(makeFakeHandle(root), { id: "disk" });
@@ -309,10 +316,45 @@ describe("two-way sync", () => {
         await engine.sync();
         expect(new TextDecoder().decode((await tfs.readFile("/f.txt"))!)).toBe("aaaa");
 
-        // Same size and same mtime: only a content hash can detect this.
+        // Old mtime + same size + new content: caching by metadata alone would
+        // miss this forever; default FSA scanning re-hashes.
         node.data = new TextEncoder().encode("bbbb");
         await engine.sync();
         expect(new TextDecoder().decode((await tfs.readFile("/f.txt"))!)).toBe("bbbb");
+    });
+
+    test("trash can be listed, restored and pruned", async () => {
+        const { a, b, local, remote, store } = await newSyncPair();
+        const enc = (s : string) => new TextEncoder().encode(s);
+        const dec = (u : Uint8Array | null) => new TextDecoder().decode(u!);
+        const engine = createSyncEngine({ local, remote, state: store });
+
+        await a.writeFile("/one.txt", enc("one"));
+        await a.writeFile("/two.txt", enc("two"));
+        await engine.sync();
+        await a.unlink("/one.txt");
+        await engine.sync();
+        await a.unlink("/two.txt");
+        await engine.sync();
+
+        const items = await remote.listTrash();
+        expect(items.length).toBe(2);
+
+        const one = items.find(i => i.path === "one.txt")!;
+        await restoreFromTrash(remote, one, "/restored.txt");
+        expect(dec(await b.readFile("/restored.txt"))).toBe("one");
+
+        // Restoring over an existing file preserves the overwritten version.
+        await restoreFromTrash(remote, items.find(i => i.path === "two.txt")!, "/restored.txt");
+        expect(dec(await b.readFile("/restored.txt"))).toBe("two");
+
+        // A sync brings the restored file back to the other side.
+        await engine.sync();
+        expect(dec(await a.readFile("/restored.txt"))).toBe("two");
+
+        const removed = await pruneTrash(remote, { keep: 1 });
+        expect(removed).toBeGreaterThanOrEqual(2);
+        expect((await remote.listTrash()).length).toBeLessThanOrEqual(1);
     });
 
     test("leftover staging from a crash is cleaned up", async () => {
@@ -608,5 +650,12 @@ describe("FSA replica (mock)", () => {
         await tfs.unlink("/local.txt");
         await engine.sync();
         expect(root.children.has("local.txt")).toBe(false);
+
+        const trash = await fsa.listTrash();
+        expect(trash.length).toBe(1);
+        await restoreFromTrash(fsa, trash[0]!, "restored.txt");
+        expect(new TextDecoder().decode(await fsa.read("restored.txt"))).toBe("hello");
+        expect(await pruneTrash(fsa, { keep: 0 })).toBe(1);
+        expect((await fsa.listTrash()).length).toBe(0);
     });
 });

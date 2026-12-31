@@ -411,10 +411,21 @@ const sync = createSyncEngine({
     remote: createFSAReplica(handle),
     state:  new IndexedDBStateStore("tinyfs-sync:project-demo"),
     exclude: [".git"],
+    trashRetention: { keep: 50, maxAgeMs: 30 * 24 * 60 * 60 * 1000 },
 });
 
 await sync.sync();
 const stop = sync.startAuto({ pollMs: 5000 });
+```
+
+Trash recovery and maintenance:
+
+```ts
+import { restoreFromTrash, pruneTrash } from "@bielok/tinyfs/sync";
+
+const items = await replica.listTrash();
+await restoreFromTrash(replica, items[0]!, "restored/file.txt");
+await pruneTrash(replica, { keep: 20, maxAgeMs: 7 * 24 * 60 * 60 * 1000 });
 ```
 
 Sync is a local three-way merge with a safety-first apply pipeline:
@@ -424,6 +435,9 @@ Sync is a local three-way merge with a safety-first apply pipeline:
 - replaced/deleted files are backed up to `.tinyfs-sync/trash/<sha256>/<path>` (on by default), streamed and verified
 - writes commit atomically (temp+rename on TinyFS, `createWritable()` swap on FSA)
 - touched paths are revalidated and verified after commit; the base only advances after verification
+- concurrent-change failures automatically retry with all scan caches discarded (full re-hash), so a stale metadata cache cannot wedge sync
+- FSA hashes file content by default; set `{ trustFileMetadata: true }` to opt into faster size+mtime caching
+- `trashRetention` prunes backups after successful cycles; `listTrash` / `restoreFromTrash` / `pruneTrash` expose recovery
 - TinyFS commits/removes are conditional on inode + version inside the IndexedDB transaction, so racing edits fail the cycle instead of being overwritten; FSA re-reads immediately before commit/remove (FSA has no CAS)
 - an exclusive Web Lock serialises sync cycles per project; a crash simply reruns from the old base (staging is discarded, destructive ops are trash-backed and idempotent)
 - case/Unicode/Windows-name collisions are refused on incompatible replicas; set `{ caseSensitive: true }` for Linux volumes
