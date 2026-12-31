@@ -91,6 +91,25 @@ describe("unkernel adapter", () => {
         );
     });
 
+    test("create works without the optional flags argument (unkernel calls create(path, mode))", async () => {
+        const f = await fs.create!("/no-flags.txt", 0o644);
+        expect((await f.write!(0, new TextEncoder().encode("ok")))).toBe(2);
+        await f.close!();
+        expect((await fs.getattr("/no-flags.txt")).size).toBe(2);
+    });
+
+    test("create with append flag appends", async () => {
+        const f = await fs.create!("/append.txt", 0o644, { append: true });
+        await f.write!(0, new TextEncoder().encode("a"));
+        await f.close!();
+        const g = await fs.open("/append.txt", { read: true, write: true, truncate: false, append: true });
+        await g.write!(0, new TextEncoder().encode("b"));
+        await g.close!();
+        const r = await fs.open("/append.txt", { read: true, write: false, truncate: false, append: false });
+        expect(new TextDecoder().decode((await r.read(0, 2)) as Uint8Array)).toBe("ab");
+        await r.close!();
+    });
+
     test("errors carry errno codes", async () => {
         await Promise.resolve(fs.getattr("/nope")).then(
             () => { throw new Error("expected ENOENT"); },

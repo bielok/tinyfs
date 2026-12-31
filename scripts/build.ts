@@ -149,6 +149,22 @@ async function buildTypes () : Promise<void>
         console.error(proc.stderr.toString());
         process.exit(1);
     }
+
+    // Declaration files must not reference ".ts" specifiers: consumers
+    // without allowImportingTsExtensions (e.g. NodeNext / TS 7) reject them.
+    // ".js" specifiers resolve to the sibling ".d.ts" in every resolution mode.
+
+    const glob = new Bun.Glob("dist/*.d.ts");
+
+    for await (const file of glob.scan("."))
+    {
+        let text : string = await Bun.file(file).text();
+
+        text = text.replace(/(from\s+["'])(\.{1,2}\/[^"']+)\.ts(["'])/g, "$1$2.js$3");
+        text = text.replace(/(import\s*\(\s*["'])(\.{1,2}\/[^"']+)\.ts(["']\s*\))/g, "$1$2.js$3");
+
+        await Bun.write(file, text);
+    }
 }
 
 async function main () : Promise<void>

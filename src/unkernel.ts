@@ -99,7 +99,7 @@ export interface Fs
     getattr(path : string) : MaybePromise<FsAttr>;
     readdir(path : string) : MaybePromise<FsDirEntry[]>;
     open(path : string, flags : FsOpenFlags) : MaybePromise<FsFile>;
-    create?(path : string, mode : number, flags : Pick<FsOpenFlags, "append">) : MaybePromise<FsFile>;
+    create?(path : string, mode : number, flags? : Pick<FsOpenFlags, "append">) : MaybePromise<FsFile>;
     mkdir?(path : string, mode : number) : MaybePromise<void>;
     symlink?(path : string, target : string) : MaybePromise<void>;
     readlink?(path : string) : MaybePromise<string>;
@@ -421,10 +421,10 @@ export function createUnkernelFs (tfs : TinyFS) : Fs
             return makeFile(fd, flags.write, p);
         },
 
-        async create (path : string, mode : number, flags : Pick<FsOpenFlags, "append">) : Promise<FsFile>
+        async create (path : string, mode : number, flags? : Pick<FsOpenFlags, "append">) : Promise<FsFile>
         {
             const p = checkPath(path);
-            const oflags = O.CREATE | O.EXCLUSIVE | O.READ_WRITE | (flags.append ? O.APPEND : 0);
+            const oflags = O.CREATE | O.EXCLUSIVE | O.READ_WRITE | (flags?.append ? O.APPEND : 0);
             const fd = await openFd(p, oflags, mode);
             return makeFile(fd, true, p);
         },
