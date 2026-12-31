@@ -128,7 +128,7 @@ async function buildVariant (
 async function buildTypes () : Promise<void>
 {
     const proc = Bun.spawnSync([
-        "bunx", "tsc", "src/tinyfs.ts", "src/unkernel.ts", "src/sync.ts", "src/fsa.ts",
+        "bunx", "tsc", "src/tinyfs.ts", "src/unkernel.ts", "src/sync.ts", "src/fsa.ts", "src/errors.ts", "src/sha256.ts",
         "--declaration", "--emitDeclarationOnly",
         "--outDir", "dist",
         "--skipLibCheck",

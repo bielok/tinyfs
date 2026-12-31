@@ -7,6 +7,8 @@ import {
     planSync,
     MemoryStateStore,
     sha256Hex,
+    SyncConcurrentError,
+    SyncSafetyError,
 } from "../src/sync.ts";
 import type { Manifest, SyncEntry, SyncReplica, SyncState, HashCache } from "../src/sync.ts";
 
@@ -176,6 +178,303 @@ describe("two-way sync", () => {
         expect(await b.readFile("/keep.txt")).not.toBeNull();
     });
 
+    test("file vs directory conflict preserves the file before replacing it", async () => {
+        const { a, b, engine } = await newSyncPair();
+        await a.writeFile("/x", new TextEncoder().encode("LOCALFILE"));
+        await b.mkdir("/x");
+        await b.writeFile("/x/child", new TextEncoder().encode("C"));
+
+        const rep = await engine.sync();
+        expect(rep.conflicts.length).toBe(1);
+        const copy = rep.conflicts[0]!.copy;
+
+        // Directory wins the original path; the file content survives as a
+        // conflict copy on both sides and in the trash on the side it came from.
+        const sb : { size : number; mode : number; nlink : number } = { size: 0, mode: 0, nlink: 0 };
+        expect((await a.stat("/x", sb))).toBe(0);
+        expect((sb.mode & O.TYPE_DIR) !== 0).toBe(true);
+        expect(new TextDecoder().decode((await a.readFile("/" + copy))!)).toBe("LOCALFILE");
+        expect(new TextDecoder().decode((await b.readFile("/" + copy))!)).toBe("LOCALFILE");
+        expect(new TextDecoder().decode((await b.readFile("/x/child"))!)).toBe("C");
+
+        const hash = await sha256Hex(new TextEncoder().encode("LOCALFILE"));
+        expect(new TextDecoder().decode((await a.readFile(`/.tinyfs-sync/trash/${hash}/x`))!)).toBe("LOCALFILE");
+    });
+
+    test("deletes keep a recoverable trash copy", async () => {
+        const { a, b, engine } = await newSyncPair();
+        await a.writeFile("/f.txt", new TextEncoder().encode("valuable"));
+        await engine.sync();
+        await a.unlink("/f.txt");
+        const rep = await engine.sync();
+        expect(rep.remoteDeletes).toContain("f.txt");
+
+        const hash = await sha256Hex(new TextEncoder().encode("valuable"));
+        expect((await b.stat("/f.txt", { size: 0, mode: 0, nlink: 0 }))).toBe(-1);
+        expect(new TextDecoder().decode((await b.readFile(`/.tinyfs-sync/trash/${hash}/f.txt`))!)).toBe("valuable");
+    });
+
+    test("a failure before commit leaves the original and old base intact, then recovers", async () => {
+        const { a, b, local, remote, store } = await newSyncPair();
+        await a.writeFile("/f.txt", new TextEncoder().encode("v1"));
+        await createSyncEngine({ local, remote, state: store }).sync();
+
+        let failNext = true;
+        const flakyRemote : SyncReplica = {
+            ...remote,
+            async commitStage (token : string, path : string, mode? : number) {
+                if (failNext) { failNext = false; throw new Error("simulated crash"); }
+                return remote.commitStage(token, path, mode);
+            },
+        };
+
+        await a.writeFile("/f.txt", new TextEncoder().encode("v2"));
+        const engine = createSyncEngine({ local, remote: flakyRemote, state: store });
+
+        await expect(engine.sync()).rejects.toThrow("simulated crash");
+
+        // Local was updated; remote still has v1; base was not advanced, and
+        // v1 is in remote trash only if it was replaced (it was not).
+        expect(new TextDecoder().decode((await a.readFile("/f.txt"))!)).toBe("v2");
+        expect(new TextDecoder().decode((await b.readFile("/f.txt"))!)).toBe("v1");
+        expect(await store.load().then(s => s?.base["f.txt"]?.hash)).toBe(await sha256Hex(new TextEncoder().encode("v1")));
+
+        // Next cycle with a healthy replica converges without loss.
+        const rep = await createSyncEngine({ local, remote, state: store }).sync();
+        expect(new TextDecoder().decode((await b.readFile("/f.txt"))!)).toBe("v2");
+        expect(rep.conflicts.length).toBe(0);
+    });
+
+    test("concurrent modification after scan aborts instead of being overwritten", async () => {
+        const { a, b, local, remote, store } = await newSyncPair();
+        await a.writeFile("/f.txt", new TextEncoder().encode("base"));
+        await createSyncEngine({ local, remote, state: store }).sync();
+
+        await a.writeFile("/f.txt", new TextEncoder().encode("agent-edit"));
+
+        // These replicas mutate the scanned side right after its scan, simulating
+        // an editor/agent writing between scan and apply.
+        let mutated = false;
+        const racing : SyncReplica = {
+            ...remote,
+            async scan (cache, exclude) {
+                const m = await remote.scan(cache, exclude);
+                if (!mutated) { mutated = true; await b.writeFile("/f.txt", new TextEncoder().encode("user-edit")); }
+                return m;
+            },
+        };
+
+        const engine = createSyncEngine({ local, remote: racing, state: store });
+        await expect(engine.sync()).rejects.toBeInstanceOf(SyncConcurrentError);
+
+        // Neither edit was destroyed.
+        expect(new TextDecoder().decode((await a.readFile("/f.txt"))!)).toBe("agent-edit");
+        expect(new TextDecoder().decode((await b.readFile("/f.txt"))!)).toBe("user-edit");
+    });
+
+    test("refuses case/normalization collisions on case-insensitive replicas", async () => {
+        const { createFSAReplica } = await import("../src/fsa.ts");
+        const { a } = await newSyncPair();
+        const tfsA = a;
+        await tfsA.writeFile("/Foo", new TextEncoder().encode("A"));
+        await tfsA.writeFile("/foo", new TextEncoder().encode("B"));
+
+        const root = memDir() as Extract<MemNode, { kind: "dir" }>;
+        const fsa = createFSAReplica(makeFakeHandle(root), { id: "disk" });
+        const engine = createSyncEngine({
+            local: createTinyFSReplica(tfsA, "/", "tfs"),
+            remote: fsa,
+            state: new MemoryStateStore(),
+        });
+
+        await expect(engine.sync()).rejects.toBeInstanceOf(SyncSafetyError);
+        expect(root.children.has("Foo")).toBe(false);
+        expect(root.children.has("foo")).toBe(false);
+    });
+
+    test("FSA same-size edits within timestamp resolution are still detected", async () => {
+        const { createFSAReplica } = await import("../src/fsa.ts");
+        const tfs = await TinyFS.create("fsa-racy-" + Date.now());
+        const root = memDir() as Extract<MemNode, { kind: "dir" }>;
+        const node = { kind: "file" as const, data: new TextEncoder().encode("aaaa"), lastModified: Date.now() };
+        root.children.set("f.txt", node);
+
+        const fsa = createFSAReplica(makeFakeHandle(root), { id: "disk" });
+        const engine = createSyncEngine({
+            local: createTinyFSReplica(tfs, "/", "tfs"),
+            remote: fsa,
+            state: new MemoryStateStore(),
+        });
+
+        await engine.sync();
+        expect(new TextDecoder().decode((await tfs.readFile("/f.txt"))!)).toBe("aaaa");
+
+        // Same size and same mtime: only a content hash can detect this.
+        node.data = new TextEncoder().encode("bbbb");
+        await engine.sync();
+        expect(new TextDecoder().decode((await tfs.readFile("/f.txt"))!)).toBe("bbbb");
+    });
+
+    test("leftover staging from a crash is cleaned up", async () => {
+        const { a, b, engine } = await newSyncPair();
+        // A valid internal root (marker present) with a leftover staging file.
+        await a.mkdir("/.tinyfs-sync");
+        await a.writeFile("/.tinyfs-sync/owner", new TextEncoder().encode("tinyfs-sync-internal-v1"));
+        await a.mkdir("/.tinyfs-sync/tmp");
+        await a.writeFile("/.tinyfs-sync/tmp/stale-token", new TextEncoder().encode("junk"));
+        await a.writeFile("/real.txt", new TextEncoder().encode("real"));
+
+        await engine.sync();
+        expect(await a.stat("/.tinyfs-sync/tmp", { size: 0, mode: 0, nlink: 0 })).toBe(-1);
+        expect(new TextDecoder().decode((await b.readFile("/real.txt"))!)).toBe("real");
+        expect(await b.stat("/.tinyfs-sync/tmp", { size: 0, mode: 0, nlink: 0 })).toBe(-1);
+    });
+
+    test("an unowned .tinyfs-sync directory is never touched", async () => {
+        const { a, b, engine } = await newSyncPair();
+        await a.mkdir("/.tinyfs-sync");
+        await a.writeFile("/.tinyfs-sync/user-data.txt", new TextEncoder().encode("important"));
+        await a.writeFile("/real.txt", new TextEncoder().encode("real"));
+
+        await expect(engine.sync()).rejects.toBeInstanceOf(SyncSafetyError);
+        expect(new TextDecoder().decode((await a.readFile("/.tinyfs-sync/user-data.txt"))!)).toBe("important");
+        expect(await b.stat("/real.txt", { size: 0, mode: 0, nlink: 0 })).toBe(-1);
+    });
+
+    test("symlinks are left untouched instead of being deleted or synced", async () => {
+        const { a, b, engine } = await newSyncPair();
+        await a.writeFile("/target.txt", new TextEncoder().encode("T"));
+        await a.symlink("target.txt", "/link");
+        await b.writeFile("/other.txt", new TextEncoder().encode("O"));
+
+        await engine.sync();
+        expect(await a.readlink("/link")).toBe("target.txt");
+        expect(await b.stat("/link", { size: 0, mode: 0, nlink: 0 })).toBe(-1);
+        expect(new TextDecoder().decode((await a.readFile("/other.txt"))!)).toBe("O");
+    });
+
+    test("a corrupt/partial trash copy is rewritten before the original is destroyed", async () => {
+        const { a, b, engine } = await newSyncPair();
+        await a.writeFile("/f.txt", new TextEncoder().encode("keepme"));
+        await engine.sync();
+
+        const hash = await sha256Hex(new TextEncoder().encode("keepme"));
+        await b.mkdir("/.tinyfs-sync");
+        await b.mkdir(`/.tinyfs-sync/trash`);
+        await b.mkdir(`/.tinyfs-sync/trash/${hash}`);
+        await b.writeFile(`/.tinyfs-sync/trash/${hash}/f.txt`, new TextEncoder().encode("partial"));
+
+        await a.unlink("/f.txt");
+        await engine.sync();
+
+        expect(await b.stat("/f.txt", { size: 0, mode: 0, nlink: 0 })).toBe(-1);
+        expect(new TextDecoder().decode((await b.readFile(`/.tinyfs-sync/trash/${hash}/f.txt`))!)).toBe("keepme");
+    });
+
+    test("streams multi-chunk files without corruption", async () => {
+        const { createFSAReplica } = await import("../src/fsa.ts");
+        const tfs = await TinyFS.create("fsa-large-" + Date.now());
+        const root = memDir() as Extract<MemNode, { kind: "dir" }>;
+
+        const size = 700 * 1024;
+        const big = new Uint8Array(size);
+        for (let i = 0; i < size; i++) big[i] = (i * 13 + 5) & 0xff;
+        root.children.set("big.bin", { kind: "file", data: big, lastModified: 10 });
+
+        const fsa = createFSAReplica(makeFakeHandle(root), { id: "disk" });
+        const engine = createSyncEngine({
+            local: createTinyFSReplica(tfs, "/", "tfs"),
+            remote: fsa,
+            state: new MemoryStateStore(),
+        });
+
+        await engine.sync();
+        const got = (await tfs.readFile("/big.bin"))!;
+        expect(got.length).toBe(size);
+        expect(await sha256Hex(got)).toBe(await sha256Hex(big));
+
+        const updated = new Uint8Array(size);
+        updated.set(big);
+        updated[350 * 1024] = (updated[350 * 1024]! + 1) & 0xff;
+        await tfs.writeFile("/big.bin", updated);
+        await engine.sync();
+
+        const node = root.children.get("big.bin") as Extract<MemNode, { kind: "file" }>;
+        expect(node.data.length).toBe(size);
+        expect(await sha256Hex(node.data)).toBe(await sha256Hex(updated));
+    });
+
+    test("fault injection at every remote mutation recovers without loss", async () => {
+        for (let failAt = 1; failAt <= 12; failAt++)
+        {
+            const { a, b, local, remote, store } = await newSyncPair();
+            const enc = (s : string) => new TextEncoder().encode(s);
+            const dec = (u : Uint8Array | null) => new TextDecoder().decode(u!);
+
+            await a.writeFile("/a.txt", enc("old-a"));
+            await a.writeFile("/b.txt", enc("old-b"));
+            await a.writeFile("/c.txt", enc("same"));
+            await createSyncEngine({ local, remote, state: store }).sync();
+
+            await a.writeFile("/a.txt", enc("new-a"));
+            await a.unlink("/b.txt");
+            await a.writeFile("/d.txt", enc("new-d"));
+
+            let calls = 0;
+            let injected = false;
+            const wrapped : SyncReplica = {
+                ...remote,
+                async stageChunks (path, chunks, hash) {
+                    calls++;
+                    if (calls === failAt) { injected = true; throw new Error("inject stage"); }
+                    return remote.stageChunks(path, chunks, hash);
+                },
+                async commitStage (token, path, mode, expected) {
+                    calls++;
+                    if (calls === failAt) { injected = true; throw new Error("inject commit"); }
+                    return remote.commitStage(token, path, mode, expected);
+                },
+                async preserve (path, entry) {
+                    calls++;
+                    if (calls === failAt) { injected = true; throw new Error("inject preserve"); }
+                    return remote.preserve(path, entry);
+                },
+                async remove (path, type, expected) {
+                    calls++;
+                    if (calls === failAt) { injected = true; throw new Error("inject remove"); }
+                    return remote.remove(path, type, expected);
+                },
+            };
+
+            try
+            {
+                await createSyncEngine({ local, remote: wrapped, state: store }).sync();
+            }
+            catch
+            {
+                // expected at the injected point
+            }
+
+            const rep = await createSyncEngine({ local, remote, state: store }).sync();
+            expect(rep.conflicts.length).toBe(0);
+
+            expect(dec(await a.readFile("/a.txt"))).toBe("new-a");
+            expect(dec(await b.readFile("/a.txt"))).toBe("new-a");
+            expect(dec(await a.readFile("/d.txt"))).toBe("new-d");
+            expect(dec(await b.readFile("/d.txt"))).toBe("new-d");
+            expect(await a.stat("/b.txt", { size: 0, mode: 0, nlink: 0 })).toBe(-1);
+            expect(await b.stat("/b.txt", { size: 0, mode: 0, nlink: 0 })).toBe(-1);
+            expect(dec(await a.readFile("/c.txt"))).toBe("same");
+            expect(dec(await b.readFile("/c.txt"))).toBe("same");
+
+            const oldAHash = await sha256Hex(enc("old-a"));
+            expect(dec(await b.readFile(`/.tinyfs-sync/trash/${oldAHash}/a.txt`))).toBe("old-a");
+
+            if (!injected && failAt > 8)
+                break;
+        }
+    });
+
     test("persists base across engines and restarts", async () => {
         const store = new MemoryStateStore();
         const { a, b, engine } = await newSyncPair(store);
@@ -208,17 +507,36 @@ function makeFakeHandle (node : MemNode, name = "", rootNode? : MemNode) : any
             kind: "file",
             name,
             async getFile () {
+                const data = node.data.slice();
                 return {
-                    size: node.data.length,
+                    size: data.length,
                     lastModified: node.lastModified,
-                    async arrayBuffer () { return node.data.slice().buffer; },
+                    async arrayBuffer () { return data.slice().buffer; },
+                    stream () {
+                        return new ReadableStream<Uint8Array>({
+                            start (controller) {
+                                const step = 64 * 1024;
+                                for (let i = 0; i < data.length; i += step)
+                                    controller.enqueue(data.subarray(i, Math.min(data.length, i + step)));
+                                controller.close();
+                            },
+                        });
+                    },
                 };
             },
             async createWritable () {
-                let buf = new Uint8Array(0);
+                const chunks : Uint8Array[] = [];
                 return {
-                    async write (data : Uint8Array) { buf = new Uint8Array(data); },
-                    async close () { node.data = buf; node.lastModified = Date.now() + Math.random(); },
+                    async write (data : Uint8Array) { chunks.push(new Uint8Array(data)); },
+                    async close () {
+                        let total = 0;
+                        for (const c of chunks) total += c.length;
+                        const buf = new Uint8Array(total);
+                        let off = 0;
+                        for (const c of chunks) { buf.set(c, off); off += c.length; }
+                        node.data = buf;
+                        node.lastModified = Date.now() + Math.random();
+                    },
                 };
             },
         };
@@ -235,6 +553,7 @@ function makeFakeHandle (node : MemNode, name = "", rootNode? : MemNode) : any
                 child = memDir();
                 node.children.set(childName, child);
             }
+            if (child.kind !== "dir") throw new DOMException("type mismatch", "TypeMismatchError");
             return makeFakeHandle(child, childName);
         },
         async getFileHandle (childName : string, opts? : { create?: boolean }) {
@@ -245,6 +564,7 @@ function makeFakeHandle (node : MemNode, name = "", rootNode? : MemNode) : any
                 child = { kind: "file", data: new Uint8Array(0), lastModified: Date.now() };
                 node.children.set(childName, child);
             }
+            if (child.kind !== "file") throw new DOMException("type mismatch", "TypeMismatchError");
             return makeFakeHandle(child, childName);
         },
         async removeEntry (childName : string, opts? : { recursive?: boolean }) {

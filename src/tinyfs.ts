@@ -1218,6 +1218,287 @@ class TinyFS
     }
 
     /**
+     * Conditional unlink used by sync: removes the file only if the inode id
+     * and version still match. Returns 0 on success, -1 on an ordinary error
+     * (missing, directory), or -2 if the target changed concurrently.
+     */
+
+    async unlinkChecked (
+        path             : string,
+        expected_ino     : int,
+        expected_version : uint
+    ) : Promise<int>
+    {
+        try
+        {
+            const tx  : IDBTransaction = this.fs_db!.transaction([STORE_INODES, STORE_BLOCKS], TX_READ_WRITE);
+            const res : PathResolution = await this._resolvePath(tx, path, true);
+
+            if (res.id < 0 || res.name === "")
+                return -1;
+
+            const parent_inode : INode | null = await this._getInode(tx, res.id);
+
+            if (parent_inode === null || (parent_inode.mode & O.TYPE_MASK) !== O.TYPE_DIR || parent_inode.entries === undefined)
+                return -1;
+
+            const child_id : int | undefined = parent_inode.entries[res.name];
+
+            if (child_id === undefined)
+                return -1;
+
+            const child_inode : INode | null = await this._getInode(tx, child_id);
+
+            if (child_inode === null || (child_inode.mode & O.TYPE_MASK) === O.TYPE_DIR)
+                return -1;
+
+            this._ensureTimes(child_inode);
+
+            if (child_id !== expected_ino || child_inode.version !== expected_version)
+                return -2;
+
+            delete parent_inode.entries[res.name];
+            child_inode.nlink--;
+
+            this._touch(parent_inode);
+            this._touch(child_inode, false);
+
+            await this._putInode(tx, parent_inode);
+
+            if (child_inode.nlink <= 0)
+            {
+                if ((this.open_counts.get(child_id) ?? 0) > 0)
+                {
+                    child_inode.orphan = true;
+                    await this._putInode(tx, child_inode);
+                }
+                else
+                {
+                    await this._deleteInode(tx, child_id);
+                    await this._deleteBlocks(tx, child_id);
+                }
+            }
+            else
+            {
+                await this._putInode(tx, child_inode);
+            }
+
+            this.dcache.clear();
+            this._notify("remove", path, child_id);
+            return 0;
+        }
+        catch
+        {
+            return -1;
+        }
+    }
+
+    async rmdirChecked (
+        path             : string,
+        expected_ino     : int,
+        expected_version : uint
+    ) : Promise<int>
+    {
+        try
+        {
+            const tx  : IDBTransaction = this.fs_db!.transaction([STORE_INODES], TX_READ_WRITE);
+            const res : PathResolution = await this._resolvePath(tx, path, true);
+
+            if (res.id < 0 || res.name === "")
+                return -1;
+
+            const parent_inode : INode | null = await this._getInode(tx, res.id);
+
+            if (parent_inode === null || (parent_inode.mode & O.TYPE_MASK) !== O.TYPE_DIR || parent_inode.entries === undefined)
+                return -1;
+
+            const child_id : int | undefined = parent_inode.entries[res.name];
+
+            if (child_id === undefined)
+                return -1;
+
+            const child_inode : INode | null = await this._getInode(tx, child_id);
+
+            if (child_inode === null || (child_inode.mode & O.TYPE_MASK) !== O.TYPE_DIR || child_inode.entries === undefined)
+                return -1;
+
+            this._ensureTimes(child_inode);
+
+            if (child_id !== expected_ino || child_inode.version !== expected_version)
+                return -2;
+
+            if (Object.keys(child_inode.entries).length > 0)
+                return -1;
+
+            delete parent_inode.entries[res.name];
+
+            this._touch(parent_inode, false);
+            await this._putInode(tx, parent_inode);
+            await this._deleteInode(tx, child_id);
+
+            this.dcache.clear();
+            this._notify("rmdir", path, child_id);
+            return 0;
+        }
+        catch
+        {
+            return -1;
+        }
+    }
+
+    /**
+     * Conditional rename used by sync commits: move oldpath to newpath only if
+     * the source inode and the destination state still match. expected_new_ino
+     * of 0 means "destination must be absent"; otherwise the destination must
+     * exist with that inode and expected_new_version.
+     *
+     * Returns 0 on success, -1 on ordinary failure, -2 on concurrent change.
+     */
+
+    async renameChecked (
+        oldpath              : string,
+        newpath              : string,
+        expected_old_ino     : int,
+        expected_old_version : uint,
+        expected_new_ino     : int,
+        expected_new_version : uint
+    ) : Promise<int>
+    {
+        try
+        {
+            const old_norm = this._normalizePath(oldpath);
+            const new_norm = this._normalizePath(newpath);
+
+            if (old_norm === null || new_norm === null || old_norm === "/" || new_norm === "/")
+                return -1;
+
+            if (old_norm === new_norm)
+                return -1;
+
+            if (new_norm.startsWith(old_norm + "/"))
+                return -1;
+
+            const tx      : IDBTransaction = this.fs_db!.transaction([STORE_INODES, STORE_BLOCKS], TX_READ_WRITE);
+            const old_res : PathResolution = await this._resolvePath(tx, oldpath, false);
+
+            if (old_res.id < 0)
+                return -1;
+
+            const old_inode : INode | null = await this._getInode(tx, old_res.id);
+
+            if (old_inode === null)
+                return -1;
+
+            this._ensureTimes(old_inode);
+
+            if (old_res.id !== expected_old_ino || old_inode.version !== expected_old_version)
+                return -2;
+
+            const old_is_dir = (old_inode.mode & O.TYPE_MASK) === O.TYPE_DIR;
+
+            const old_parent_res : PathResolution = await this._resolvePath(tx, oldpath, true);
+            const new_res        : PathResolution = await this._resolvePath(tx, newpath, true);
+
+            if (old_parent_res.id < 0 || old_parent_res.name === "" ||
+                new_res.id < 0        || new_res.name === "")
+                return -1;
+
+            const old_parent : INode | null = await this._getInode(tx, old_parent_res.id);
+
+            if (old_parent === null || (old_parent.mode & O.TYPE_MASK) !== O.TYPE_DIR || old_parent.entries === undefined)
+                return -1;
+
+            const new_parent : INode | null = old_parent_res.id === new_res.id
+                ? old_parent
+                : await this._getInode(tx, new_res.id);
+
+            if (new_parent === null || (new_parent.mode & O.TYPE_MASK) !== O.TYPE_DIR || new_parent.entries === undefined)
+                return -1;
+
+            const existing_id : int | undefined = new_parent.entries[new_res.name];
+
+            if (expected_new_ino === 0)
+            {
+                if (existing_id !== undefined)
+                    return -2;
+            }
+            else
+            {
+                if (existing_id !== expected_new_ino)
+                    return -2;
+
+                const existing_inode : INode | null = await this._getInode(tx, existing_id);
+
+                if (existing_inode === null)
+                    return -1;
+
+                this._ensureTimes(existing_inode);
+
+                if (existing_inode.version !== expected_new_version)
+                    return -2;
+
+                const existing_is_dir = (existing_inode.mode & O.TYPE_MASK) === O.TYPE_DIR;
+
+                if (existing_is_dir)
+                {
+                    if (!old_is_dir || Object.keys(existing_inode.entries ?? {}).length > 0)
+                        return -1;
+                }
+                else if (old_is_dir)
+                {
+                    return -1;
+                }
+
+                existing_inode.nlink--;
+                this._touch(existing_inode, false);
+
+                if (existing_inode.nlink <= 0)
+                {
+                    if (!existing_is_dir && (this.open_counts.get(existing_id) ?? 0) > 0)
+                    {
+                        existing_inode.orphan = true;
+                        await this._putInode(tx, existing_inode);
+                    }
+                    else
+                    {
+                        await this._deleteInode(tx, existing_id);
+
+                        if (!existing_is_dir)
+                            await this._deleteBlocks(tx, existing_id);
+                    }
+                }
+                else
+                {
+                    await this._putInode(tx, existing_inode);
+                }
+            }
+
+            delete old_parent.entries[old_parent_res.name];
+            new_parent.entries[new_res.name] = old_res.id;
+
+            this._touch(old_parent);
+            this._touch(old_inode, false);
+
+            if (new_parent !== old_parent)
+                this._touch(new_parent);
+
+            await this._putInode(tx, old_inode);
+            await this._putInode(tx, old_parent);
+
+            if (new_parent !== old_parent)
+                await this._putInode(tx, new_parent);
+
+            this.dcache.clear();
+            this._notify("rename", newpath, old_res.id);
+            return 0;
+        }
+        catch
+        {
+            return -1;
+        }
+    }
+
+    /**
      * Removes an empty directory.
      *
      * @returns 0 on success, -1 if the path is not a directory, is not empty,

@@ -417,11 +417,23 @@ await sync.sync();
 const stop = sync.startAuto({ pollMs: 5000 });
 ```
 
-Sync is a local three-way merge: the last agreed manifest is persisted in
-IndexedDB, pushes/pulls are incremental (hash-cached), deletes propagate only
-with base evidence, and concurrent divergent edits keep both versions with a
-deterministic `.sync-conflict-<hash>` copy. `.git` is excluded by default and
-symlinks are not synced to FSA (which cannot represent them).
+Sync is a local three-way merge with a safety-first apply pipeline:
+
+- last agreed manifest persisted in IndexedDB; deletes propagate only with base evidence
+- every write is streamed in 256 KiB chunks, hash-verified and **staged on both replicas before any destructive operation**
+- replaced/deleted files are backed up to `.tinyfs-sync/trash/<sha256>/<path>` (on by default), streamed and verified
+- writes commit atomically (temp+rename on TinyFS, `createWritable()` swap on FSA)
+- touched paths are revalidated and verified after commit; the base only advances after verification
+- TinyFS commits/removes are conditional on inode + version inside the IndexedDB transaction, so racing edits fail the cycle instead of being overwritten; FSA re-reads immediately before commit/remove (FSA has no CAS)
+- an exclusive Web Lock serialises sync cycles per project; a crash simply reruns from the old base (staging is discarded, destructive ops are trash-backed and idempotent)
+- case/Unicode/Windows-name collisions are refused on incompatible replicas; set `{ caseSensitive: true }` for Linux volumes
+- internal storage lives under `.tinyfs-sync/` with an ownership marker; an existing unowned directory is never cleaned or modified and aborts the sync safely
+- `.git` is excluded by default; symlinks are left untouched rather than deleted or materialised on FSA
+
+Divergent edits keep both versions: local content stays at the original path
+and remote content is written to a deterministic `.sync-conflict-<hash>` copy
+on both sides. Use `lockName` in `SyncOptions` to scope the lock to a project
+when multiple projects share the same replica ids.
 
 ## Building & Running tests
 

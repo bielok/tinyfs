@@ -125,4 +125,78 @@ describe("browser", () => {
             expect(result).toBeNull();
         });
     }
+
+    test("two-way sync against a real OPFS directory handle", async () => {
+        const result = await page!.evaluate(async () => {
+            const { TinyFS } = await import("/dist/tinyfs.esm.js" as any);
+            const { createSyncEngine, createTinyFSReplica, MemoryStateStore } = await import("/dist/sync.esm.js" as any);
+            const { createFSAReplica } = await import("/dist/fsa.esm.js" as any);
+
+            const enc = (s : string) => new TextEncoder().encode(s);
+            const dec = (b : Uint8Array | null) => new TextDecoder().decode(b!);
+
+            const opfsRoot = await navigator.storage.getDirectory();
+            const work = await opfsRoot.getDirectoryHandle("sync-test-" + Date.now(), { create: true });
+            const tfs = await TinyFS.create("opfs-sync-" + Date.now());
+            const engine = createSyncEngine({
+                local: createTinyFSReplica(tfs, "/", "tfs"),
+                remote: createFSAReplica(work, { id: "opfs" }),
+                state: new MemoryStateStore(),
+            });
+
+            const writeOpfs = async (name : string, data : Uint8Array) => {
+                const h = await work.getFileHandle(name, { create: true });
+                const w = await h.createWritable();
+                await w.write(data as unknown as BufferSource);
+                await w.close();
+            };
+
+            await writeOpfs("from-disk.txt", enc("disk"));
+            await engine.sync();
+            const fromDisk = dec(await tfs.readFile("/from-disk.txt"));
+
+            await tfs.writeFile("/from-web.txt", enc("web"));
+            await engine.sync();
+            const webFile = await (await work.getFileHandle("from-web.txt")).getFile();
+            const fromWeb = dec(new Uint8Array(await webFile.arrayBuffer()));
+
+            await tfs.unlink("/from-disk.txt");
+            await engine.sync();
+            let gone = false;
+            try { await work.getFileHandle("from-disk.txt"); } catch { gone = true; }
+
+            await tfs.writeFile("/conf.txt", enc("base"));
+            await engine.sync();
+            await tfs.writeFile("/conf.txt", enc("local"));
+            await writeOpfs("conf.txt", enc("remote"));
+            const rep = await engine.sync();
+            const copy = rep.conflicts[0]?.copy as string | undefined;
+            const remoteConf = dec(new Uint8Array(await (await (await work.getFileHandle("conf.txt")).getFile()).arrayBuffer()));
+            const copyLocal  = copy ? dec((await tfs.readFile("/" + copy))!) : null;
+            const copyRemoteFile = copy ? await (await work.getFileHandle(copy)).getFile() : null;
+            const copyRemote = copyRemoteFile ? dec(new Uint8Array(await copyRemoteFile.arrayBuffer())) : null;
+
+            return {
+                fromDisk,
+                fromWeb,
+                gone,
+                conflictCount: rep.conflicts.length,
+                localWinner: dec(await tfs.readFile("/conf.txt")),
+                remoteWinner: remoteConf,
+                copyLocal,
+                copyRemote,
+            };
+        });
+
+        expect(result).toEqual({
+            fromDisk: "disk",
+            fromWeb: "web",
+            gone: true,
+            conflictCount: 1,
+            localWinner: "local",
+            remoteWinner: "local",
+            copyLocal: "remote",
+            copyRemote: "remote",
+        });
+    });
 });
